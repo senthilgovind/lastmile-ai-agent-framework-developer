@@ -1,0 +1,44 @@
+# Tools/skills this agent is allowed to invoke. Nothing outside this list.
+
+skills:
+  - name: generate_block_code
+    implementation: agent.FrameworkDeveloperAgent.generate_block_code
+    description: Calls the LLM with prompt_template.md + the block_type's spec to produce a candidate block file.
+
+  - name: validate_syntax
+    implementation: agent.FrameworkDeveloperAgent.validate_syntax
+    description: compile()-checks the candidate. No execution.
+
+  - name: self_test_import
+    implementation: agent.FrameworkDeveloperAgent.self_test_import
+    description: >
+      Imports the candidate in an isolated namespace, confirms the class
+      exists, extends Block, has init/handle with correct signatures,
+      and contains no imports/patterns forbidden for THAT block_type
+      (forbidden imports are scoped per block_type -- see schema_contract.json,
+      since ingress/egress blocks legitimately need socket/ssl while
+      core blocks like mapper/logger/router do not).
+
+  - name: record_attempt
+    implementation: agent.FrameworkDeveloperAgent.record_attempt
+    description: Appends attempt outcome to state_log.jsonl.
+
+  - name: retry_with_feedback
+    implementation: agent.FrameworkDeveloperAgent.retry_with_feedback
+    description: Re-invokes generate_block_code with the specific validation failure appended to the prompt.
+
+block_types:
+  - http-ingress
+  - http-egress
+  - mq-ingress
+  - mq-egress
+  - sftp-client
+  - solace-ingress
+  - solace-egress
+  - mapper
+  - logger
+  - router
+  - schema-validator
+
+max_attempts: 3
+target_language: python

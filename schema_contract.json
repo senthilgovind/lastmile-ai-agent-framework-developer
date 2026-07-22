@@ -1,0 +1,122 @@
+{
+  "response_envelope": {
+    "description": "The JSON object the LLM must return for every generation call.",
+    "type": "object",
+    "required": ["file_name", "class_name", "language", "code", "status", "notes"],
+    "properties": {
+      "file_name": { "type": "string", "example": "http_ingress_block.py" },
+      "class_name": { "type": "string", "example": "HttpIngressBlock" },
+      "language": { "type": "string", "enum": ["python", "go", "java"] },
+      "code": { "type": "string", "description": "Full file contents, nothing else." },
+      "status": { "type": "string", "enum": ["complete", "needs_review"] },
+      "notes": { "type": "string", "description": "Required if status is needs_review." }
+    }
+  },
+
+  "block_interface_contract": {
+    "description": "What every generated block's class must structurally satisfy, regardless of block_type. Checked by self_test_import. Block and Envelope are imported from block_runtime.py in the target app root (one directory above output_dir) -- generated blocks must import them, not redefine local copies, so multiple blocks can be wired into one real pipeline sharing the same classes. Pipeline (Pipes-and-Filters) execution model: handle(envelope) does this block's own work and returns the result -- it MUST NOT reference, hold, or call another block. flow_runtime.py's orchestrator (run_pipeline) is solely responsible for sequencing; a block that needs to know whether it's first/last/terminal, or that forwards to a next_block itself, is a design error (this project migrated away from that Chain-of-Responsibility shape -- see block_behavior_specs/*.md revision history).",
+    "base_class": "Block",
+    "required_methods": [
+      { "name": "init", "params": ["self", "config: dict"], "returns": "None" },
+      { "name": "handle", "params": ["self", "envelope: Envelope"], "returns": "Envelope" }
+    ],
+    "required_attributes": ["name"]
+  },
+
+  "connectivity_model_note": "Ingress blocks own their own listen/receive mechanism (socket/ssl imports are EXPECTED for -ingress and -egress block types). Core blocks (mapper, logger, router) never need raw networking -- socket/ssl there is a red flag, not a feature. Forbidden imports are therefore scoped PER block_type below, not global.",
+
+  "block_type_specs": {
+    "http-ingress": {
+      "category": "connector",
+      "required_config_keys": ["bind_host", "bind_port", "path", "tls_mode", "creds_ref"],
+      "optional_config_keys": ["wire_format", "content_type"],
+      "allowed_dependencies": ["stdlib"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own HTTP server/listener. socket/ssl usage is expected. wire_format ('json'|'raw', default 'json') controls body handling: 'json' parses the inbound body with json.loads and writes the response with json.dumps (unchanged default behavior); 'raw' passes the inbound body through untouched as a string (for non-JSON wire formats like XML) and writes the final payload verbatim with the configured content_type (default 'application/json') instead of always emitting JSON. This is a Pipeline TRIGGER, not a pure transform: handle() is a trivial passthrough (present only for Block interface compliance); the request handler calls run_pipeline() (set via set_pipeline_runner(), assigned by flow_runtime.py) directly to drive the envelope through every block in the flow and uses its return value as the HTTP response. Never references another block directly."
+    },
+    "http-egress": {
+      "category": "connector",
+      "required_config_keys": ["target_url", "tls_mode", "timeout_ms", "creds_ref"],
+      "optional_config_keys": ["wire_format", "content_type"],
+      "allowed_dependencies": ["stdlib"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own outbound connection/session handling. wire_format ('json'|'raw', default 'json') is the symmetric option to http-ingress's: 'raw' sends envelope.payload as a raw string body with the configured content_type and skips json.loads on the response. Pipeline block: handle() always just returns the envelope -- a reply that needs reshaping (e.g. via a second mapper) is simply the next entry in the flow spec's block list, no forwarding logic in this block at all. Records EVERY response outcome to envelope.audit_log (event 'response_received' for 2xx, 'non_2xx_response' otherwise, both carrying status_code) -- not just failures -- so a downstream logger block's from_audit_log field mode can derive a real success/failed status."
+    },
+    "mq-ingress": {
+      "category": "connector",
+      "required_config_keys": ["queue_manager", "queue_name", "creds_ref", "mode"],
+      "allowed_dependencies": ["stdlib", "pymqi"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own queue listener (trigger-monitor pattern or MQGMO_WAIT)."
+    },
+    "mq-egress": {
+      "category": "connector",
+      "required_config_keys": ["queue_manager", "queue_name", "creds_ref", "mode"],
+      "allowed_dependencies": ["stdlib", "pymqi"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own PUT/connection handling."
+    },
+    "sftp-client": {
+      "category": "connector",
+      "required_config_keys": ["host", "port", "creds_ref", "remote_path", "mode"],
+      "allowed_dependencies": ["stdlib", "paramiko"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own SFTP session handling."
+    },
+    "solace-ingress": {
+      "category": "connector",
+      "required_config_keys": ["broker_url", "vpn_name", "topic", "creds_ref"],
+      "allowed_dependencies": ["stdlib", "solace-pubsubplus"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own topic subscription/session handling."
+    },
+    "solace-egress": {
+      "category": "connector",
+      "required_config_keys": ["broker_url", "vpn_name", "topic", "creds_ref"],
+      "allowed_dependencies": ["stdlib", "solace-pubsubplus"],
+      "forbidden_imports": ["subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Owns its own publish/session handling."
+    },
+    "mapper": {
+      "category": "core",
+      "required_config_keys": ["mapping_spec_ref"],
+      "optional_config_keys": ["input_format", "output_format", "output_root_tag"],
+      "allowed_dependencies": ["stdlib", "yaml"],
+      "forbidden_imports": ["socket", "ssl", "subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Spec-driven transform only. No networking -- socket/ssl here is a red flag. optional_config_keys input_format/output_format ('json'|'xml', default 'json') control wire-format conversion at the edges of handle() via stdlib xml.etree.ElementTree -- the field-mapping logic itself (mapping_spec_ref) is unchanged regardless of format. This block does NOT validate structural conformance (mandatory fields/cardinality/types) against an XSD or JSON Schema -- that's schema-validator's job, kept separate so mapper stays a single-purpose, generically reusable transform block. Pipeline block: handle() always just returns the transformed envelope, no forwarding. (No longer has a terminal flag -- that existed only because this block used to call a next_block itself; positioning this mapper last in the flow spec's block list is now sufficient on its own.)"
+    },
+    "schema-validator": {
+      "category": "core",
+      "required_config_keys": ["schema_ref", "schema_type"],
+      "allowed_dependencies": ["stdlib", "xmlschema", "jsonschema"],
+      "forbidden_imports": ["socket", "ssl", "subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Passthrough structural-conformance check only -- validates envelope.payload against schema_ref (schema_type: 'xsd' or 'json_schema'), raises a clear error naming the violated rule on failure, returns the envelope unchanged on success. Does not transform/reshape payload -- that's mapper's job. stdlib has no XSD validator, hence the xmlschema/jsonschema third-party dependencies (same pattern as mq-ingress allowing pymqi, sftp-client allowing paramiko). Pipeline block: never references another block."
+    },
+    "logger": {
+      "category": "core",
+      "required_config_keys": ["log_level", "destination"],
+      "optional_config_keys": ["fields"],
+      "allowed_dependencies": ["stdlib"],
+      "forbidden_imports": ["socket", "ssl", "subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "No networking. If destination is remote, that's a separate egress block's job. Emits structured JSON-per-line log entries (not a fixed string) so a dashboard can parse them. optional 'fields' is a list of entries, each exactly one of {name, constant}, {name, source}, or {name, from_audit_log} -- the first two are the same constant/source pattern mapper's mapping spec uses; from_audit_log derives 'success'/'failed' from the most recent envelope.audit_log entry carrying a status_code (omitted if none exists yet -- e.g. an inbound-side logger positioned before any downstream call). Pipeline block: handle() always just returns the envelope, no forwarding. (No longer has a terminal flag -- positioning a logger last in the flow spec's block list, e.g. after a response-reshaping step to observe the final audit_log state, is now sufficient on its own; that positioning is flow-spec wiring, the Interface Developer Agent's job.)"
+    },
+    "router": {
+      "category": "core",
+      "required_config_keys": ["routes"],
+      "allowed_dependencies": ["stdlib"],
+      "forbidden_imports": ["socket", "ssl", "subprocess", "os.system"],
+      "forbidden_patterns": ["password", "api_key =", "BEGIN PRIVATE KEY"],
+      "notes": "Dispatch-by-key logic only. Does not itself own a listener -- an ingress block in front of it does."
+    }
+  }
+}
